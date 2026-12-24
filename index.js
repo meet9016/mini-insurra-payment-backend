@@ -3,7 +3,6 @@ const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const Razorpay = require('razorpay');
-const { recordOrder, hasOrder, upsertPayment, listPayments } = require('./store');
 
 const APP_SOURCE = 'insuraa-payment-app';
 
@@ -13,10 +12,21 @@ const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID;
 const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
 const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const AUTH_SECRET = process.env.AUTH_SECRET || '';
+const AUTH_TOKEN_TTL_HOURS = Number(process.env.AUTH_TOKEN_TTL_HOURS) || 24;
 
 if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
   console.error(
-    'Missing RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET in server/.env'
+    'Missing RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET in .env'
+  );
+  process.exit(1);
+}
+
+if (!ADMIN_EMAIL || !ADMIN_PASSWORD || !AUTH_SECRET) {
+  console.error(
+    'Missing ADMIN_EMAIL, ADMIN_PASSWORD, or AUTH_SECRET in .env'
   );
   process.exit(1);
 }
@@ -66,17 +76,291 @@ function timingSafeEqualHex(expectedHex, receivedHex) {
   return crypto.timingSafeEqual(expectedBuf, receivedBuf);
 }
 
+function timingSafeEqualString(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') {
+    return false;
+  }
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function createAuthToken(email) {
+  const now = Math.floor(Date.now() / 1000);
+  const ttlSeconds = Math.max(AUTH_TOKEN_TTL_HOURS, 1) * 3600;
+  const exp = now + ttlSeconds;
+  const payload = Buffer.from(
+    JSON.stringify({ email, iat: now, exp }),
+    'utf8'
+  ).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return { token: `${payload}.${signature}`, expiresAt: exp, email };
+}
+
+function verifyAuthToken(token) {
+  if (typeof token !== 'string' || !token.includes('.')) {
+    return null;
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return null;
+  }
+  const [payload, receivedSig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(payload)
+    .digest('base64url');
+  if (!timingSafeEqualString(expectedSig, receivedSig)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    const now = Math.floor(Date.now() / 1000);
+    if (!decoded || typeof decoded.exp !== 'number' || decoded.exp <= now) {
+      return null;
+    }
+    if (decoded.email !== ADMIN_EMAIL) {
+      return null;
+    }
+    return { email: decoded.email, exp: decoded.exp };
+  } catch (_err) {
+    return null;
+  }
+}
+
+function requireAuth(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const [scheme, token] = authHeader.split(' ');
+  if (scheme !== 'Bearer' || !token) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required. Please log in.',
+    });
+  }
+  const session = verifyAuthToken(token);
+  if (!session) {
+    return res.status(401).json({
+      success: false,
+      message: 'Session expired or invalid. Please log in again.',
+    });
+  }
+  req.user = session;
+  return next();
+}
+
+function formatPayment(payment, fallback = {}) {
+  return {
+    id: payment?.id || fallback.id || '',
+    orderId: payment?.order_id || payment?.orderId || fallback.orderId || '',
+    amount: Number(payment?.amount ?? fallback.amount ?? 0),
+    currency: payment?.currency || fallback.currency || 'INR',
+    status: payment?.status || fallback.status || 'captured',
+    method: payment?.method || fallback.method || 'N/A',
+    email: payment?.email || fallback.email || '',
+    contact: payment?.contact || fallback.contact || '',
+    description: payment?.description || fallback.description || '',
+    errorDescription:
+      payment?.error_description || fallback.errorDescription || '',
+    verified: Boolean(
+      fallback.verified ??
+        (payment?.status === 'captured' || payment?.status === 'authorized')
+    ),
+    createdAt:
+      payment?.created_at ||
+      payment?.createdAt ||
+      fallback.createdAt ||
+      Math.floor(Date.now() / 1000),
+  };
+}
+
+function buildPaymentSummary(payments) {
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const startOfTodaySec = Math.floor(startOfToday.getTime() / 1000);
+
+  let totalAmount = 0;
+  let capturedCount = 0;
+  let capturedAmount = 0;
+  let authorizedCount = 0;
+  let authorizedAmount = 0;
+  let failedCount = 0;
+  let failedAmount = 0;
+  let refundedCount = 0;
+  let refundedAmount = 0;
+  let todayCount = 0;
+  let todayAmount = 0;
+  const methods = {};
+
+  for (const item of payments) {
+    const amt = Number(item.amount || 0);
+    totalAmount += amt;
+
+    const methodKey = String(item.method || 'unknown').toLowerCase();
+    if (!methods[methodKey]) {
+      methods[methodKey] = { name: methodKey, count: 0, amount: 0 };
+    }
+    methods[methodKey].count += 1;
+    if (item.status === 'captured') {
+      methods[methodKey].amount += amt;
+    }
+
+    if (item.status === 'captured') {
+      capturedCount += 1;
+      capturedAmount += amt;
+      if (Number(item.createdAt || 0) >= startOfTodaySec) {
+        todayCount += 1;
+        todayAmount += amt;
+      }
+    } else if (item.status === 'authorized') {
+      authorizedCount += 1;
+      authorizedAmount += amt;
+    } else if (item.status === 'failed') {
+      failedCount += 1;
+      failedAmount += amt;
+    } else if (item.status === 'refunded') {
+      refundedCount += 1;
+      refundedAmount += amt;
+    }
+  }
+
+  const totalCount = payments.length;
+  return {
+    totalCount,
+    totalAmount,
+    capturedCount,
+    capturedAmount,
+    authorizedCount,
+    authorizedAmount,
+    failedCount,
+    failedAmount,
+    refundedCount,
+    refundedAmount,
+    todayCount,
+    todayAmount,
+    avgCapturedAmount:
+      capturedCount > 0 ? Math.round(capturedAmount / capturedCount) : 0,
+    successRate:
+      totalCount > 0 ? Math.round((capturedCount / totalCount) * 100) : 0,
+    methods: Object.values(methods).sort((a, b) => b.count - a.count),
+  };
+}
+
+async function listAppPayments({ count = 50, skip = 0 } = {}) {
+  const BATCH_SIZE = 100;
+  const MAX_PAGES = 10;
+  const paymentsById = new Map();
+  let orderSkip = 0;
+  let truncated = false;
+
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const batch = await razorpay.orders.all({
+      count: BATCH_SIZE,
+      skip: orderSkip,
+      'expand[]': 'payments',
+    });
+
+    const orders = Array.isArray(batch?.items) ? batch.items : [];
+    for (const order of orders) {
+      if (order?.notes?.appSource !== APP_SOURCE) continue;
+      const orderPayments = Array.isArray(order?.payments?.items)
+        ? order.payments.items
+        : [];
+      for (const payment of orderPayments) {
+        if (!payment?.id || paymentsById.has(payment.id)) continue;
+        paymentsById.set(
+          payment.id,
+          formatPayment(payment, {
+            orderId: order.id,
+            description: order?.notes?.description || '',
+          })
+        );
+      }
+    }
+
+    if (orders.length < BATCH_SIZE) {
+      break;
+    }
+
+    orderSkip += orders.length;
+    if (page === MAX_PAGES - 1) {
+      truncated = true;
+    }
+  }
+
+  const sorted = Array.from(paymentsById.values()).sort(
+    (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
+  );
+  const items = sorted.slice(skip, skip + count);
+  return {
+    total: sorted.length,
+    items,
+    hasMore: skip + items.length < sorted.length || truncated,
+    summary: buildPaymentSummary(sorted),
+  };
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'razorpay-payment-server' });
 });
 
+// Authentication endpoints
+app.post('/api/auth/login', (req, res) => {
+  const { email, password } = req.body || {};
+  const normalizedEmail =
+    typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
+
+  if (!normalizedEmail || !rawPassword) {
+    return res.status(400).json({
+      success: false,
+      message: 'Email and password are required.',
+    });
+  }
+
+  const emailMatches = timingSafeEqualString(normalizedEmail, ADMIN_EMAIL);
+  const passwordMatches = timingSafeEqualString(rawPassword, ADMIN_PASSWORD);
+
+  if (!emailMatches || !passwordMatches) {
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid email or password.',
+    });
+  }
+
+  const session = createAuthToken(ADMIN_EMAIL);
+  return res.json({
+    success: true,
+    token: session.token,
+    expiresAt: session.expiresAt,
+    user: { email: session.email },
+  });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  return res.json({
+    success: true,
+    user: { email: req.user.email },
+    expiresAt: req.user.exp,
+  });
+});
+
+app.post('/api/auth/logout', requireAuth, (_req, res) => {
+  return res.json({
+    success: true,
+    message: 'Logged out successfully.',
+  });
+});
+
 // Expose only the public Razorpay Key ID to the frontend
-app.get('/api/razorpay/key', (_req, res) => {
+app.get('/api/razorpay/key', requireAuth, (_req, res) => {
   res.json({ keyId: RAZORPAY_KEY_ID });
 });
 
 // Step 1: Create a Razorpay order
-app.post('/api/razorpay/create-order', async (req, res) => {
+app.post('/api/razorpay/create-order', requireAuth, async (req, res) => {
   try {
     const {
       amount,
@@ -117,15 +401,6 @@ app.post('/api/razorpay/create-order', async (req, res) => {
 
     const order = await razorpay.orders.create(orderPayload);
 
-    // Track this order so only payments initiated from this app are recorded/listed
-    recordOrder({
-      id: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      receipt: order.receipt,
-      description: safeNotes.description || '',
-    });
-
     return res.status(201).json({
       success: true,
       keyId: RAZORPAY_KEY_ID,
@@ -152,7 +427,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
 });
 
 // Step 2: Verify payment signature after Razorpay Checkout succeeds
-app.post('/api/razorpay/verify-payment', async (req, res) => {
+app.post('/api/razorpay/verify-payment', requireAuth, async (req, res) => {
   try {
     const {
       razorpay_order_id,
@@ -211,20 +486,15 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
       );
     }
 
-    // Save verified payment into this app's local payment history
-    const savedPayment = upsertPayment({
+    const savedPayment = formatPayment(paymentDetails, {
       id: razorpay_payment_id,
       orderId: razorpay_order_id,
-      amount: paymentDetails?.amount ?? 0,
-      currency: paymentDetails?.currency ?? 'INR',
-      status: paymentDetails?.status ?? 'captured',
-      method: paymentDetails?.method ?? 'N/A',
-      email: paymentDetails?.email ?? '',
-      contact: paymentDetails?.contact ?? '',
-      description: paymentDetails?.description ?? '',
+      amount: 0,
+      currency: 'INR',
+      status: 'captured',
+      method: 'N/A',
       errorDescription: '',
       verified: true,
-      createdAt: paymentDetails?.createdAt,
     });
 
     return res.json({
@@ -233,7 +503,7 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
       message: 'Payment verified successfully.',
       paymentId: razorpay_payment_id,
       orderId: razorpay_order_id,
-      payment: savedPayment || paymentDetails,
+      payment: savedPayment,
     });
   } catch (error) {
     console.error('Verify payment error:', error);
@@ -246,7 +516,7 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
 });
 
 // Record a failed payment attempt initiated from this app
-app.post('/api/razorpay/record-failure', async (req, res) => {
+app.post('/api/razorpay/record-failure', requireAuth, async (req, res) => {
   try {
     const {
       orderId,
@@ -265,7 +535,20 @@ app.post('/api/razorpay/record-failure', async (req, res) => {
     }
 
     // Only accept failures for orders created by this app
-    if (!hasOrder(orderId)) {
+    let order;
+    try {
+      order = await razorpay.orders.fetch(orderId);
+    } catch (orderErr) {
+      if (orderErr?.statusCode === 404 || orderErr?.statusCode === 400) {
+        return res.status(403).json({
+          success: false,
+          message: 'Order does not belong to this app.',
+        });
+      }
+      throw orderErr;
+    }
+
+    if (order?.notes?.appSource !== APP_SOURCE) {
       return res.status(403).json({
         success: false,
         message: 'Order does not belong to this app.',
@@ -279,20 +562,16 @@ app.post('/api/razorpay/record-failure', async (req, res) => {
       // Fallback to payload details if Razorpay lookup fails
     }
 
-    const saved = upsertPayment({
+    const saved = formatPayment(paymentDetails, {
       id: paymentId,
       orderId,
-      amount: paymentDetails?.amount ?? Number(amount || 0),
-      currency: paymentDetails?.currency ?? currency,
-      status: paymentDetails?.status ?? 'failed',
-      method: paymentDetails?.method ?? 'N/A',
-      email: paymentDetails?.email ?? '',
-      contact: paymentDetails?.contact ?? '',
-      description: paymentDetails?.description ?? description,
-      errorDescription:
-        paymentDetails?.error_description || errorDescription || 'Payment failed.',
+      amount: Number(amount || 0),
+      currency,
+      status: 'failed',
+      method: 'N/A',
+      description: description || order?.notes?.description || '',
+      errorDescription: errorDescription || 'Payment failed.',
       verified: false,
-      createdAt: paymentDetails?.created_at,
     });
 
     return res.status(201).json({
@@ -308,8 +587,8 @@ app.post('/api/razorpay/record-failure', async (req, res) => {
   }
 });
 
-// Fetch list of payments made in THIS app only
-app.get('/api/razorpay/payments', (req, res) => {
+// Fetch list of payments made in THIS app only (directly from Razorpay)
+app.get('/api/razorpay/payments', requireAuth, async (req, res) => {
   try {
     const rawCount = Number(req.query.count);
     const rawSkip = Number(req.query.skip);
@@ -318,7 +597,7 @@ app.get('/api/razorpay/payments', (req, res) => {
       : 50;
     const skip = Number.isFinite(rawSkip) ? Math.max(Math.trunc(rawSkip), 0) : 0;
 
-    const { total, items, hasMore } = listPayments({ count, skip });
+    const { total, items, hasMore, summary } = await listAppPayments({ count, skip });
 
     return res.json({
       success: true,
@@ -326,18 +605,23 @@ app.get('/api/razorpay/payments', (req, res) => {
       total,
       items,
       hasMore,
+      summary,
     });
   } catch (error) {
-    console.error('List payments error:', error);
-    return res.status(500).json({
+    console.error('List payments error:', error?.error || error);
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({
       success: false,
-      message: 'Unable to load payment list.',
+      message:
+        error?.error?.description ||
+        error?.message ||
+        'Unable to load payment list.',
     });
   }
 });
 
 // Optional: Fetch payment status directly from Razorpay
-app.get('/api/razorpay/payment/:paymentId', async (req, res) => {
+app.get('/api/razorpay/payment/:paymentId', requireAuth, async (req, res) => {
   try {
     const { paymentId } = req.params;
     const payment = await razorpay.payments.fetch(paymentId);

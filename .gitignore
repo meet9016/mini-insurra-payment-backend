@@ -6,9 +6,6 @@ node_modules/
 .env.*
 !.env.example
 
-# Runtime payment data
-data/
-
 # Logs
 logs/
 *.log
