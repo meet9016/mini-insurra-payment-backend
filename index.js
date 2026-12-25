@@ -3,12 +3,16 @@ const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
 const Razorpay = require('razorpay');
+const { connectDB, ensureAdminUser } = require('./db');
+const User = require('./models/User');
+const { verifyPassword } = require('./utils/password');
 
 const APP_SOURCE = 'insuraa-payment-app';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
+const MONGODB_URI = process.env.MONGODB_URI || '';
 const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID;
 const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
 const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -24,10 +28,8 @@ if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
   process.exit(1);
 }
 
-if (!ADMIN_EMAIL || !ADMIN_PASSWORD || !AUTH_SECRET) {
-  console.error(
-    'Missing ADMIN_EMAIL, ADMIN_PASSWORD, or AUTH_SECRET in .env'
-  );
+if (!MONGODB_URI || !AUTH_SECRET) {
+  console.error('Missing MONGODB_URI or AUTH_SECRET in .env');
   process.exit(1);
 }
 
@@ -85,19 +87,19 @@ function timingSafeEqualString(a, b) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-function createAuthToken(email) {
+function createAuthToken({ email, role = 'admin' }) {
   const now = Math.floor(Date.now() / 1000);
   const ttlSeconds = Math.max(AUTH_TOKEN_TTL_HOURS, 1) * 3600;
   const exp = now + ttlSeconds;
   const payload = Buffer.from(
-    JSON.stringify({ email, iat: now, exp }),
+    JSON.stringify({ email, role, iat: now, exp }),
     'utf8'
   ).toString('base64url');
   const signature = crypto
     .createHmac('sha256', AUTH_SECRET)
     .update(payload)
     .digest('base64url');
-  return { token: `${payload}.${signature}`, expiresAt: exp, email };
+  return { token: `${payload}.${signature}`, expiresAt: exp, email, role };
 }
 
 function verifyAuthToken(token) {
@@ -122,10 +124,14 @@ function verifyAuthToken(token) {
     if (!decoded || typeof decoded.exp !== 'number' || decoded.exp <= now) {
       return null;
     }
-    if (decoded.email !== ADMIN_EMAIL) {
+    if (typeof decoded.email !== 'string' || !decoded.email) {
       return null;
     }
-    return { email: decoded.email, exp: decoded.exp };
+    return {
+      email: decoded.email,
+      role: decoded.role || 'admin',
+      exp: decoded.exp,
+    };
   } catch (_err) {
     return null;
   }
@@ -306,43 +312,49 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'razorpay-payment-server' });
 });
 
-// Authentication endpoints
-app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body || {};
-  const normalizedEmail =
-    typeof email === 'string' ? email.trim().toLowerCase() : '';
-  const rawPassword = typeof password === 'string' ? password : '';
+// Authentication endpoints (backed by MongoDB)
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const normalizedEmail =
+      typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const rawPassword = typeof password === 'string' ? password : '';
 
-  if (!normalizedEmail || !rawPassword) {
-    return res.status(400).json({
+    if (!normalizedEmail || !rawPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email and password are required.',
+      });
+    }
+
+    const user = await User.findOne({ email: normalizedEmail });
+    if (!user || !verifyPassword(rawPassword, user.passwordHash)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid email or password.',
+      });
+    }
+
+    const session = createAuthToken({ email: user.email, role: user.role });
+    return res.json({
+      success: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: { email: session.email, role: session.role },
+    });
+  } catch (error) {
+    console.error('Login error:', error);
+    return res.status(500).json({
       success: false,
-      message: 'Email and password are required.',
+      message: 'Server error while logging in.',
     });
   }
-
-  const emailMatches = timingSafeEqualString(normalizedEmail, ADMIN_EMAIL);
-  const passwordMatches = timingSafeEqualString(rawPassword, ADMIN_PASSWORD);
-
-  if (!emailMatches || !passwordMatches) {
-    return res.status(401).json({
-      success: false,
-      message: 'Invalid email or password.',
-    });
-  }
-
-  const session = createAuthToken(ADMIN_EMAIL);
-  return res.json({
-    success: true,
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: { email: session.email },
-  });
 });
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   return res.json({
     success: true,
-    user: { email: req.user.email },
+    user: { email: req.user.email, role: req.user.role },
     expiresAt: req.user.exp,
   });
 });
@@ -683,6 +695,21 @@ app.post('/api/razorpay/webhook', (req, res) => {
   return res.json({ received: true, event });
 });
 
-app.listen(PORT, () => {
-  console.log(`Razorpay server running at http://localhost:${PORT}`);
-});
+async function startServer() {
+  try {
+    await connectDB(MONGODB_URI);
+    await ensureAdminUser({
+      email: ADMIN_EMAIL || 'admin@insuraa.com',
+      password: ADMIN_PASSWORD || 'Insuraa@123',
+    });
+
+    app.listen(PORT, () => {
+      console.log(`Razorpay server running at http://localhost:${PORT}`);
+    });
+  } catch (error) {
+    console.error('Failed to start server:', error.message);
+    process.exit(1);
+  }
+}
+
+startServer();
