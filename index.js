@@ -39,20 +39,31 @@ const razorpay = new Razorpay({
 });
 
 const allowedOrigins = CLIENT_URL.split(',')
-  .map((origin) => origin.trim())
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error(`Origin ${origin} is not allowed by CORS`));
-    },
-    credentials: true,
-  })
-);
+const corsOptions = {
+  origin: (origin, callback) => {
+    const normalizedOrigin =
+      typeof origin === 'string' ? origin.trim().replace(/\/+$/, '') : '';
+    if (
+      !normalizedOrigin ||
+      allowedOrigins.includes('*') ||
+      allowedOrigins.includes(normalizedOrigin)
+    ) {
+      return callback(null, true);
+    }
+    const err = new Error(`Origin ${origin} is not allowed by CORS`);
+    err.statusCode = 403;
+    return callback(err);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // Preserve raw request body for Razorpay webhook signature verification
 app.use(
@@ -693,6 +704,14 @@ app.post('/api/razorpay/webhook', (req, res) => {
 
   // Handle events like payment.captured, payment.failed, order.paid here
   return res.json({ received: true, event });
+});
+
+app.use((err, _req, res, _next) => {
+  const statusCode = err?.statusCode || 500;
+  return res.status(statusCode).json({
+    success: false,
+    message: err?.message || 'Internal server error.',
+  });
 });
 
 async function startServer() {
