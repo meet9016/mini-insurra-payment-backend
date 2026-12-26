@@ -10,7 +10,7 @@ const { verifyPassword } = require('./utils/password');
 const APP_SOURCE = 'insuraa-payment-app';
 
 const app = express();
-const PORT = Number(process.env.PORT) || 5000;
+const PORT = Number(process.env.PORT) || 5002;
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 const MONGODB_URI = process.env.MONGODB_URI || '';
 const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID;
@@ -20,6 +20,10 @@ const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const AUTH_SECRET = process.env.AUTH_SECRET || '';
 const AUTH_TOKEN_TTL_HOURS = Number(process.env.AUTH_TOKEN_TTL_HOURS) || 24;
+const ALLOWED_RETURN_ORIGINS = (process.env.ALLOWED_RETURN_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 
 if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
   console.error(
@@ -42,28 +46,52 @@ const allowedOrigins = CLIENT_URL.split(',')
   .map((origin) => origin.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
-const corsOptions = {
-  origin: (origin, callback) => {
-    const normalizedOrigin =
-      typeof origin === 'string' ? origin.trim().replace(/\/+$/, '') : '';
-    if (
-      !normalizedOrigin ||
-      allowedOrigins.includes('*') ||
-      allowedOrigins.includes(normalizedOrigin)
-    ) {
-      return callback(null, true);
+const corsOptionsDelegate = (req, callback) => {
+  const origin = req.headers.origin;
+  const normalizedOrigin =
+    typeof origin === 'string' ? origin.trim().replace(/\/+$/, '') : '';
+
+  if (
+    !normalizedOrigin ||
+    allowedOrigins.includes('*') ||
+    allowedOrigins.includes(normalizedOrigin) ||
+    isAllowedReturnUrl(normalizedOrigin)
+  ) {
+    return callback(null, {
+      origin: true,
+      credentials: true,
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+    });
+  }
+
+  // Allow same-origin browser requests (e.g. POST /api/razorpay/public/verify-payment
+  // sent from the HTML page served by GET /api/razorpay/create-order on the same host)
+  try {
+    const originHost = new URL(normalizedOrigin).host.toLowerCase();
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (requestHost && originHost === requestHost) {
+      return callback(null, {
+        origin: true,
+        credentials: true,
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization'],
+      });
     }
-    const err = new Error(`Origin ${origin} is not allowed by CORS`);
-    err.statusCode = 403;
-    return callback(err);
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  } catch (_err) {
+    // Fall through to CORS rejection
+  }
+
+  const err = new Error(`Origin ${origin} is not allowed by CORS`);
+  err.statusCode = 403;
+  return callback(err);
 };
 
-app.use(cors(corsOptions));
-app.options('*', cors(corsOptions));
+app.use(cors(corsOptionsDelegate));
+app.options('*', cors(corsOptionsDelegate));
 
 // Preserve raw request body for Razorpay webhook signature verification
 app.use(
@@ -96,6 +124,536 @@ function timingSafeEqualString(a, b) {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function isAllowedReturnUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (ALLOWED_RETURN_ORIGINS.includes(parsed.origin)) {
+      return true;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === 'localhost' || hostname === '127.0.0.1') {
+      return true;
+    }
+    if (
+      parsed.protocol === 'https:' &&
+      (hostname === 'insuraa.in' ||
+        hostname.endsWith('.insuraa.in') ||
+        hostname === 'shopno.in' ||
+        hostname.endsWith('.shopno.in'))
+    ) {
+      return true;
+    }
+    return false;
+  } catch (_err) {
+    return false;
+  }
+}
+
+function sanitizeNoteValue(value, maxLen = 200) {
+  if (value === undefined || value === null) return '';
+  return String(value).trim().slice(0, maxLen);
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeScriptJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function renderDirectRazorpayPage(config) {
+  const safeConfig = safeScriptJson(config);
+  const titleText = escapeHtml(config.planName ? `Pay for ${config.planName}` : 'Insuraa Checkout');
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${titleText}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #dbeafe 0%, #f1f5f9 58%);
+      color: #0f172a;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      box-shadow: 0 20px 45px -20px rgba(15, 23, 42, 0.16);
+      padding: 32px 24px;
+      text-align: center;
+    }
+    .badge {
+      width: 44px;
+      height: 44px;
+      margin: 0 auto 12px;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #1d4ed8;
+      color: #fff;
+      font-size: 20px;
+      font-weight: 800;
+    }
+    .badge.ok {
+      background: #ecfdf5;
+      color: #059669;
+      border: 2px solid #a7f3d0;
+    }
+    h1 { margin: 0 0 8px; font-size: 19px; }
+    p { margin: 0; font-size: 13px; color: #64748b; line-height: 1.5; }
+    .alert {
+      margin-top: 14px;
+      padding: 11px 13px;
+      border-radius: 10px;
+      background: #fef2f2;
+      color: #dc2626;
+      border: 1px solid #fecaca;
+      font-size: 13px;
+      text-align: left;
+    }
+    .meta {
+      margin-top: 14px;
+      padding: 12px;
+      border-radius: 10px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      font-size: 12px;
+      text-align: left;
+      line-height: 1.7;
+      word-break: break-all;
+    }
+    .btn {
+      width: 100%;
+      margin-top: 14px;
+      padding: 11px 16px;
+      border: none;
+      border-radius: 10px;
+      background: #1d4ed8;
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn.secondary {
+      background: #fff;
+      color: #0f172a;
+      border: 1px solid #e2e8f0;
+      margin-top: 8px;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div id="icon" class="badge">₹</div>
+    <h1 id="title">Opening Razorpay...</h1>
+    <p id="message">Please wait while we launch the secure payment window.</p>
+    <div id="error" class="alert hidden"></div>
+    <div id="meta" class="meta hidden"></div>
+    <button id="retryBtn" type="button" class="btn hidden">Retry Payment</button>
+    <button id="returnBtn" type="button" class="btn secondary hidden">Return to Billing</button>
+  </div>
+
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <script>
+    (function () {
+      var cfg = ${safeConfig};
+      var iconEl = document.getElementById('icon');
+      var titleEl = document.getElementById('title');
+      var msgEl = document.getElementById('message');
+      var errEl = document.getElementById('error');
+      var metaEl = document.getElementById('meta');
+      var retryBtn = document.getElementById('retryBtn');
+      var returnBtn = document.getElementById('returnBtn');
+
+      function buildReturnUrl(params) {
+        if (!cfg.returnUrl) return '';
+        try {
+          var url = new URL(cfg.returnUrl);
+          Object.keys(params || {}).forEach(function (k) {
+            var v = params[k];
+            if (v !== undefined && v !== null && String(v).trim() !== '') {
+              url.searchParams.set(k, String(v));
+            }
+          });
+          return url.toString();
+        } catch (_err) {
+          return '';
+        }
+      }
+
+      function redirectToReturn(params) {
+        var target = buildReturnUrl(params);
+        if (target) {
+          window.location.replace(target);
+          return true;
+        }
+        return false;
+      }
+
+      function showError(msg, paymentInfo) {
+        iconEl.className = 'badge';
+        iconEl.textContent = '₹';
+        titleEl.textContent = 'Payment Failed';
+        msgEl.textContent = 'You can retry or return to billing.';
+        errEl.textContent = msg || 'Something went wrong.';
+        errEl.classList.remove('hidden');
+        retryBtn.classList.remove('hidden');
+        if (cfg.returnUrl) {
+          returnBtn.textContent = 'Return to Billing';
+          returnBtn.onclick = function () {
+            redirectToReturn({
+              paymentStatus: 'failed',
+              reason: msg || 'Payment failed.',
+              orderId: (paymentInfo && paymentInfo.orderId) || cfg.order.id,
+              paymentId: (paymentInfo && paymentInfo.paymentId) || '',
+              planId: cfg.planId,
+              planName: cfg.planName,
+            });
+          };
+          returnBtn.classList.remove('hidden');
+        }
+      }
+
+      function openCheckout() {
+        errEl.classList.add('hidden');
+        metaEl.classList.add('hidden');
+        retryBtn.classList.add('hidden');
+        returnBtn.classList.add('hidden');
+
+        if (!window.Razorpay) {
+          showError('Failed to load Razorpay Checkout SDK. Please check your internet connection.');
+          return;
+        }
+
+        titleEl.textContent = 'Opening Razorpay...';
+        msgEl.textContent = 'Complete your payment in the Razorpay popup.';
+
+        var options = {
+          key: cfg.keyId,
+          amount: cfg.order.amount,
+          currency: cfg.order.currency,
+          name: 'Insuraa Payment',
+          description: cfg.description || 'Insuraa Payment',
+          order_id: cfg.order.id,
+          prefill: {
+            name: cfg.customerName || undefined,
+            email: cfg.customerEmail || undefined,
+            contact: cfg.customerPhone || undefined,
+          },
+          notes: {
+            purpose: cfg.description || 'Insuraa Payment',
+            planName: cfg.planName || '',
+            tenantName: cfg.tenantName || '',
+          },
+          theme: {
+            color: '#1d4ed8',
+          },
+          handler: async function (response) {
+            titleEl.textContent = 'Verifying Payment...';
+            msgEl.textContent = 'Confirming your payment with Razorpay.';
+            try {
+              var res = await fetch('/api/razorpay/public/verify-payment', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  razorpay_order_id: response.razorpay_order_id,
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_signature: response.razorpay_signature,
+                }),
+              });
+              var data = await res.json().catch(function () { return {}; });
+              if (!res.ok || !data.verified) {
+                throw new Error(data.message || 'Payment verification failed.');
+              }
+
+              var amt = (data.payment && data.payment.amount) || cfg.order.amount;
+              var cur = (data.payment && data.payment.currency) || cfg.order.currency;
+
+              iconEl.className = 'badge ok';
+              iconEl.textContent = '✓';
+              titleEl.textContent = 'Payment Successful';
+              msgEl.textContent = cfg.returnUrl
+                ? 'Payment verified. Redirecting back to Billing...'
+                : 'Payment verified successfully.';
+              metaEl.textContent = 'Payment ID: ' + data.paymentId + ' | Order ID: ' + data.orderId + ' | Amount: ₹' + (amt / 100);
+              metaEl.classList.remove('hidden');
+
+              var successParams = {
+                paymentStatus: 'success',
+                paymentId: data.paymentId,
+                orderId: data.orderId,
+                amountPaise: amt,
+                currency: cur,
+                planId: cfg.planId,
+                planName: cfg.planName,
+                interval: cfg.interval,
+              };
+
+              if (cfg.returnUrl) {
+                returnBtn.textContent = 'Return to Billing Now';
+                returnBtn.onclick = function () { redirectToReturn(successParams); };
+                returnBtn.classList.remove('hidden');
+                window.setTimeout(function () { redirectToReturn(successParams); }, 1000);
+              }
+            } catch (err) {
+              showError(err.message || 'Payment completed, but verification failed.');
+            }
+          },
+          modal: {
+            ondismiss: function () {
+              var redirected = redirectToReturn({
+                paymentStatus: 'cancelled',
+                planId: cfg.planId,
+                planName: cfg.planName,
+              });
+              if (!redirected) {
+                titleEl.textContent = 'Payment Cancelled';
+                msgEl.textContent = 'You closed the payment window before completing payment.';
+                retryBtn.classList.remove('hidden');
+              }
+            },
+          },
+        };
+
+        var rzp = new window.Razorpay(options);
+        rzp.on('payment.failed', function (failureResponse) {
+          var reason =
+            (failureResponse && failureResponse.error && (failureResponse.error.description || failureResponse.error.reason)) ||
+            'Payment failed. Please try again.';
+          var failedOrderId =
+            (failureResponse && failureResponse.error && failureResponse.error.metadata && failureResponse.error.metadata.order_id) ||
+            cfg.order.id;
+          var failedPaymentId =
+            (failureResponse && failureResponse.error && failureResponse.error.metadata && failureResponse.error.metadata.payment_id) ||
+            '';
+
+          if (failedPaymentId) {
+            fetch('/api/razorpay/public/record-failure', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                orderId: failedOrderId,
+                paymentId: failedPaymentId,
+                amount: cfg.order.amount,
+                currency: cfg.order.currency,
+                description: cfg.description,
+                errorDescription: reason,
+              }),
+            }).catch(function () {});
+          }
+
+          showError(reason, { orderId: failedOrderId, paymentId: failedPaymentId });
+        });
+
+        rzp.open();
+      }
+
+      retryBtn.onclick = function () {
+        window.location.reload();
+      };
+
+      openCheckout();
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderDirectErrorPage(message, returnUrl = '') {
+  const safeMsg = escapeHtml(message);
+  const safeHref = returnUrl && isAllowedReturnUrl(returnUrl) ? escapeHtml(returnUrl) : '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Payment Error</title>
+  <style>
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; font-family:Inter,system-ui,sans-serif; background:#f1f5f9; color:#0f172a; }
+    .card { width:100%; max-width:400px; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 24px; text-align:center; }
+    .err { margin:14px 0; padding:11px 13px; border-radius:10px; background:#fef2f2; color:#dc2626; border:1px solid #fecaca; font-size:13px; }
+    a { display:inline-block; margin-top:8px; padding:10px 16px; border-radius:10px; background:#1d4ed8; color:#fff; text-decoration:none; font-size:13px; font-weight:600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 style="margin:0;font-size:19px;">Unable to start payment</h1>
+    <div class="err">${safeMsg}</div>
+    ${safeHref ? `<a href="${safeHref}">Return to Billing</a>` : ''}
+  </div>
+</body>
+</html>`;
+}
+
+async function createOrderRecord({ amount, currency = 'INR', receipt, notes = {} }) {
+  const numericAmount = Number(amount);
+  if (!Number.isFinite(numericAmount) || numericAmount < 1) {
+    const err = new Error('Amount must be a valid number of at least 1.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // Razorpay expects amount in the smallest currency unit (paise for INR)
+  const amountInSubunits = Math.round(numericAmount * 100);
+  const maxAmountInSubunits = 50000000; // ₹5,00,000 test safeguard
+  if (amountInSubunits > maxAmountInSubunits) {
+    const err = new Error('Amount exceeds the maximum allowed limit (5,00,000).');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const orderPayload = {
+    amount: amountInSubunits,
+    currency: String(currency).toUpperCase(),
+    receipt:
+      receipt || `rcpt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    notes,
+  };
+
+  const order = await razorpay.orders.create(orderPayload);
+  return {
+    keyId: RAZORPAY_KEY_ID,
+    order: {
+      id: order.id,
+      amount: order.amount,
+      currency: order.currency,
+      receipt: order.receipt,
+      status: order.status,
+    },
+  };
+}
+
+async function verifySignatureAndFetchPayment({
+  razorpay_order_id,
+  razorpay_payment_id,
+  razorpay_signature,
+  requireExternalOrder = false,
+}) {
+  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    return {
+      ok: false,
+      status: 400,
+      message:
+        'Missing razorpay_order_id, razorpay_payment_id, or razorpay_signature.',
+    };
+  }
+
+  const body = `${razorpay_order_id}|${razorpay_payment_id}`;
+  const expectedSignature = crypto
+    .createHmac('sha256', RAZORPAY_KEY_SECRET)
+    .update(body)
+    .digest('hex');
+
+  const isAuthentic = timingSafeEqualHex(
+    expectedSignature,
+    razorpay_signature
+  );
+
+  if (!isAuthentic) {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Invalid payment signature. Verification failed.',
+    };
+  }
+
+  if (requireExternalOrder) {
+    let order;
+    try {
+      order = await razorpay.orders.fetch(razorpay_order_id);
+    } catch (orderErr) {
+      if (orderErr?.statusCode === 404 || orderErr?.statusCode === 400) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Order does not belong to this checkout flow.',
+        };
+      }
+      throw orderErr;
+    }
+    if (
+      order?.notes?.appSource !== APP_SOURCE ||
+      order?.notes?.checkoutMode !== 'external'
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Order does not belong to this checkout flow.',
+      };
+    }
+  }
+
+  let paymentDetails = null;
+  try {
+    const payment = await razorpay.payments.fetch(razorpay_payment_id);
+    paymentDetails = {
+      id: payment.id,
+      orderId: payment.order_id,
+      amount: payment.amount,
+      currency: payment.currency,
+      status: payment.status,
+      method: payment.method,
+      email: payment.email,
+      contact: payment.contact,
+      description: payment.description || '',
+      createdAt: payment.created_at,
+    };
+  } catch (fetchErr) {
+    console.warn(
+      'Signature verified, but fetching payment details failed:',
+      fetchErr?.error?.description || fetchErr?.message
+    );
+  }
+
+  const savedPayment = formatPayment(paymentDetails, {
+    id: razorpay_payment_id,
+    orderId: razorpay_order_id,
+    amount: 0,
+    currency: 'INR',
+    status: 'captured',
+    method: 'N/A',
+    errorDescription: '',
+    verified: true,
+  });
+
+  return {
+    ok: true,
+    paymentId: razorpay_payment_id,
+    orderId: razorpay_order_id,
+    payment: savedPayment,
+  };
 }
 
 function createAuthToken({ email, role = 'admin' }) {
@@ -319,6 +877,63 @@ async function listAppPayments({ count = 50, skip = 0 } = {}) {
   };
 }
 
+async function listTenantPlanPayments({ tenantId }) {
+  const BATCH_SIZE = 100;
+  const MAX_PAGES = 10;
+  const paymentsById = new Map();
+  let orderSkip = 0;
+
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const batch = await razorpay.orders.all({
+      count: BATCH_SIZE,
+      skip: orderSkip,
+      'expand[]': 'payments',
+    });
+
+    const orders = Array.isArray(batch?.items) ? batch.items : [];
+    for (const order of orders) {
+      if (order?.notes?.appSource !== APP_SOURCE) continue;
+      if (order?.notes?.checkoutMode !== 'external') continue;
+      if (String(order?.notes?.tenantId || '').trim() !== tenantId) continue;
+
+      const orderPayments = Array.isArray(order?.payments?.items)
+        ? order.payments.items
+        : [];
+      for (const payment of orderPayments) {
+        if (!payment?.id || paymentsById.has(payment.id)) continue;
+        paymentsById.set(payment.id, {
+          id: payment.id,
+          orderId: order.id,
+          amount: Number(payment.amount ?? order.amount ?? 0),
+          currency: payment.currency || order.currency || 'INR',
+          status: payment.status || 'captured',
+          method: payment.method || 'N/A',
+          planId: order?.notes?.planId || '',
+          planName: order?.notes?.planName || '',
+          interval: order?.notes?.interval || '',
+          description: order?.notes?.description || payment.description || '',
+          errorDescription: payment.error_description || '',
+          verified:
+            payment.status === 'captured' || payment.status === 'authorized',
+          createdAt:
+            payment.created_at ||
+            order.created_at ||
+            Math.floor(Date.now() / 1000),
+        });
+      }
+    }
+
+    if (orders.length < BATCH_SIZE) {
+      break;
+    }
+    orderSkip += orders.length;
+  }
+
+  return Array.from(paymentsById.values()).sort(
+    (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
+  );
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'razorpay-payment-server' });
 });
@@ -382,7 +997,312 @@ app.get('/api/razorpay/key', requireAuth, (_req, res) => {
   res.json({ keyId: RAZORPAY_KEY_ID });
 });
 
-// Step 1: Create a Razorpay order
+// Direct browser GET endpoint: creates an order from URL query params (?amount=...) and opens Razorpay immediately
+app.get('/api/razorpay/create-order', async (req, res) => {
+  const {
+    amount,
+    currency = 'INR',
+    description = '',
+    planId = '',
+    planName = '',
+    interval = '',
+    tenantId = '',
+    tenantName = '',
+    name = '',
+    customerName = '',
+    email = '',
+    customerEmail = '',
+    phone = '',
+    customerPhone = '',
+    returnUrl = '',
+  } = req.query || {};
+
+  const safeReturnUrl = typeof returnUrl === 'string' ? returnUrl.trim() : '';
+  if (safeReturnUrl && !isAllowedReturnUrl(safeReturnUrl)) {
+    return res
+      .status(400)
+      .type('html')
+      .send(renderDirectErrorPage('Return URL is not allowed.'));
+  }
+
+  try {
+    const resolvedName = sanitizeNoteValue(name || customerName, 100);
+    const resolvedEmail = sanitizeNoteValue(email || customerEmail, 120);
+    const resolvedPhone = sanitizeNoteValue(phone || customerPhone, 30);
+    const resolvedPlanName = sanitizeNoteValue(planName, 80);
+    const resolvedDescription = sanitizeNoteValue(
+      description ||
+        (resolvedPlanName
+          ? `${resolvedPlanName} plan payment`
+          : 'Insuraa Subscription Payment')
+    );
+
+    const notes = {
+      appSource: APP_SOURCE,
+      checkoutMode: 'external',
+      description: resolvedDescription,
+      planId: sanitizeNoteValue(planId, 80),
+      planName: resolvedPlanName,
+      interval: sanitizeNoteValue(interval, 20),
+      tenantId: sanitizeNoteValue(tenantId, 80),
+      tenantName: sanitizeNoteValue(tenantName, 100),
+      customerName: resolvedName,
+      customerEmail: resolvedEmail,
+      customerPhone: resolvedPhone,
+      returnUrl: sanitizeNoteValue(safeReturnUrl, 240),
+    };
+
+    const result = await createOrderRecord({
+      amount,
+      currency,
+      notes,
+    });
+
+    return res
+      .status(200)
+      .type('html')
+      .send(
+        renderDirectRazorpayPage({
+          keyId: result.keyId,
+          order: result.order,
+          description: resolvedDescription,
+          planId: notes.planId,
+          planName: resolvedPlanName,
+          interval: notes.interval,
+          tenantId: notes.tenantId,
+          tenantName: notes.tenantName,
+          customerName: resolvedName,
+          customerEmail: resolvedEmail,
+          customerPhone: resolvedPhone,
+          returnUrl: safeReturnUrl,
+        })
+      );
+  } catch (error) {
+    console.error('Direct create order error:', error?.error || error);
+    const statusCode = error?.statusCode || 500;
+    const message =
+      error?.error?.description ||
+      error?.message ||
+      'Unable to create Razorpay order.';
+    return res
+      .status(statusCode)
+      .type('html')
+      .send(renderDirectErrorPage(message, safeReturnUrl));
+  }
+});
+
+app.get('/api/razorpay/public/tenant-payments', async (req, res) => {
+  try {
+    const rawTenantId = req.query?.tenantId;
+    const tenantId = typeof rawTenantId === 'string' ? rawTenantId.trim() : '';
+
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(tenantId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid tenantId is required.',
+      });
+    }
+
+    const items = await listTenantPlanPayments({ tenantId });
+    return res.json({
+      success: true,
+      total: items.length,
+      items,
+    });
+  } catch (error) {
+    console.error('List tenant plan payments error:', error?.error || error);
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({
+      success: false,
+      message:
+        error?.error?.description ||
+        error?.message ||
+        'Unable to load purchased plans.',
+    });
+  }
+});
+
+// Public hosted checkout endpoints (used when redirected from Insuraa Lite /billing)
+app.post('/api/razorpay/public/create-order', async (req, res) => {
+  try {
+    const {
+      amount,
+      currency = 'INR',
+      description = '',
+      planId = '',
+      planName = '',
+      interval = '',
+      tenantId = '',
+      tenantName = '',
+      customerName = '',
+      customerEmail = '',
+      customerPhone = '',
+      returnUrl = '',
+    } = req.body || {};
+
+    if (returnUrl && !isAllowedReturnUrl(returnUrl)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Return URL is not allowed.',
+      });
+    }
+
+    const notes = {
+      appSource: APP_SOURCE,
+      checkoutMode: 'external',
+      description: sanitizeNoteValue(
+        description || (planName ? `${planName} plan payment` : 'Insuraa Subscription Payment')
+      ),
+      planId: sanitizeNoteValue(planId, 80),
+      planName: sanitizeNoteValue(planName, 80),
+      interval: sanitizeNoteValue(interval, 20),
+      tenantId: sanitizeNoteValue(tenantId, 80),
+      tenantName: sanitizeNoteValue(tenantName, 100),
+      customerName: sanitizeNoteValue(customerName, 100),
+      customerEmail: sanitizeNoteValue(customerEmail, 120),
+      customerPhone: sanitizeNoteValue(customerPhone, 30),
+      returnUrl: sanitizeNoteValue(returnUrl, 240),
+    };
+
+    const result = await createOrderRecord({
+      amount,
+      currency,
+      notes,
+    });
+
+    return res.status(201).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error('Public create order error:', error?.error || error);
+    const statusCode = error?.statusCode || 500;
+    const message =
+      error?.error?.description ||
+      error?.message ||
+      'Unable to create Razorpay order.';
+    return res.status(statusCode).json({
+      success: false,
+      message,
+    });
+  }
+});
+
+app.post('/api/razorpay/public/verify-payment', async (req, res) => {
+  try {
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    } = req.body || {};
+
+    const result = await verifySignatureAndFetchPayment({
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      requireExternalOrder: true,
+    });
+
+    if (!result.ok) {
+      return res.status(result.status).json({
+        success: false,
+        verified: false,
+        message: result.message,
+      });
+    }
+
+    return res.json({
+      success: true,
+      verified: true,
+      message: 'Payment verified successfully.',
+      paymentId: result.paymentId,
+      orderId: result.orderId,
+      payment: result.payment,
+    });
+  } catch (error) {
+    console.error('Public verify payment error:', error);
+    return res.status(500).json({
+      success: false,
+      verified: false,
+      message: 'Server error while verifying payment.',
+    });
+  }
+});
+
+app.post('/api/razorpay/public/record-failure', async (req, res) => {
+  try {
+    const {
+      orderId,
+      paymentId,
+      amount,
+      currency = 'INR',
+      description = '',
+      errorDescription = '',
+    } = req.body || {};
+
+    if (!orderId || !paymentId) {
+      return res.status(400).json({
+        success: false,
+        message: 'orderId and paymentId are required.',
+      });
+    }
+
+    let order;
+    try {
+      order = await razorpay.orders.fetch(orderId);
+    } catch (orderErr) {
+      if (orderErr?.statusCode === 404 || orderErr?.statusCode === 400) {
+        return res.status(403).json({
+          success: false,
+          message: 'Order does not belong to this checkout flow.',
+        });
+      }
+      throw orderErr;
+    }
+
+    if (
+      order?.notes?.appSource !== APP_SOURCE ||
+      order?.notes?.checkoutMode !== 'external'
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Order does not belong to this checkout flow.',
+      });
+    }
+
+    let paymentDetails = null;
+    try {
+      paymentDetails = await razorpay.payments.fetch(paymentId);
+    } catch (_err) {
+      // Fallback to payload details if Razorpay lookup fails
+    }
+
+    const saved = formatPayment(paymentDetails, {
+      id: paymentId,
+      orderId,
+      amount: Number(amount || 0),
+      currency,
+      status: 'failed',
+      method: 'N/A',
+      description: description || order?.notes?.description || '',
+      errorDescription: errorDescription || 'Payment failed.',
+      verified: false,
+    });
+
+    return res.status(201).json({
+      success: true,
+      payment: saved,
+    });
+  } catch (error) {
+    console.error('Public record failure error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to record failed payment.',
+    });
+  }
+});
+
+// Step 1: Create a Razorpay order (Admin)
 app.post('/api/razorpay/create-order', requireAuth, async (req, res) => {
   try {
     const {
@@ -392,48 +1312,20 @@ app.post('/api/razorpay/create-order', requireAuth, async (req, res) => {
       notes = {},
     } = req.body || {};
 
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount < 1) {
-      return res.status(400).json({
-        success: false,
-        message: 'Amount must be a valid number of at least 1.',
-      });
-    }
-
-    // Razorpay expects amount in the smallest currency unit (paise for INR)
-    const amountInSubunits = Math.round(numericAmount * 100);
-    const maxAmountInSubunits = 50000000; // ₹5,00,000 test safeguard
-    if (amountInSubunits > maxAmountInSubunits) {
-      return res.status(400).json({
-        success: false,
-        message: 'Amount exceeds the maximum allowed limit (5,00,000).',
-      });
-    }
-
     const safeNotes = typeof notes === 'object' && notes !== null ? notes : {};
-    const orderPayload = {
-      amount: amountInSubunits,
-      currency: String(currency).toUpperCase(),
-      receipt:
-        receipt || `rcpt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    const result = await createOrderRecord({
+      amount,
+      currency,
+      receipt,
       notes: {
         ...safeNotes,
         appSource: APP_SOURCE,
       },
-    };
-
-    const order = await razorpay.orders.create(orderPayload);
+    });
 
     return res.status(201).json({
       success: true,
-      keyId: RAZORPAY_KEY_ID,
-      order: {
-        id: order.id,
-        amount: order.amount,
-        currency: order.currency,
-        receipt: order.receipt,
-        status: order.status,
-      },
+      ...result,
     });
   } catch (error) {
     console.error('Create order error:', error?.error || error);
@@ -449,7 +1341,7 @@ app.post('/api/razorpay/create-order', requireAuth, async (req, res) => {
   }
 });
 
-// Step 2: Verify payment signature after Razorpay Checkout succeeds
+// Step 2: Verify payment signature after Razorpay Checkout succeeds (Admin)
 app.post('/api/razorpay/verify-payment', requireAuth, async (req, res) => {
   try {
     const {
@@ -458,75 +1350,27 @@ app.post('/api/razorpay/verify-payment', requireAuth, async (req, res) => {
       razorpay_signature,
     } = req.body || {};
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({
-        success: false,
-        verified: false,
-        message:
-          'Missing razorpay_order_id, razorpay_payment_id, or razorpay_signature.',
-      });
-    }
-
-    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
-    const expectedSignature = crypto
-      .createHmac('sha256', RAZORPAY_KEY_SECRET)
-      .update(body)
-      .digest('hex');
-
-    const isAuthentic = timingSafeEqualHex(
-      expectedSignature,
-      razorpay_signature
-    );
-
-    if (!isAuthentic) {
-      return res.status(400).json({
-        success: false,
-        verified: false,
-        message: 'Invalid payment signature. Verification failed.',
-      });
-    }
-
-    // Fetch payment details from Razorpay to return authoritative status/method
-    let paymentDetails = null;
-    try {
-      const payment = await razorpay.payments.fetch(razorpay_payment_id);
-      paymentDetails = {
-        id: payment.id,
-        orderId: payment.order_id,
-        amount: payment.amount,
-        currency: payment.currency,
-        status: payment.status,
-        method: payment.method,
-        email: payment.email,
-        contact: payment.contact,
-        description: payment.description || '',
-        createdAt: payment.created_at,
-      };
-    } catch (fetchErr) {
-      console.warn(
-        'Signature verified, but fetching payment details failed:',
-        fetchErr?.error?.description || fetchErr?.message
-      );
-    }
-
-    const savedPayment = formatPayment(paymentDetails, {
-      id: razorpay_payment_id,
-      orderId: razorpay_order_id,
-      amount: 0,
-      currency: 'INR',
-      status: 'captured',
-      method: 'N/A',
-      errorDescription: '',
-      verified: true,
+    const result = await verifySignatureAndFetchPayment({
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
     });
+
+    if (!result.ok) {
+      return res.status(result.status).json({
+        success: false,
+        verified: false,
+        message: result.message,
+      });
+    }
 
     return res.json({
       success: true,
       verified: true,
       message: 'Payment verified successfully.',
-      paymentId: razorpay_payment_id,
-      orderId: razorpay_order_id,
-      payment: savedPayment,
+      paymentId: result.paymentId,
+      orderId: result.orderId,
+      payment: result.payment,
     });
   } catch (error) {
     console.error('Verify payment error:', error);
