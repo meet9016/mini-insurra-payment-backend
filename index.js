@@ -20,6 +20,7 @@ const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const AUTH_SECRET = process.env.AUTH_SECRET || '';
 const AUTH_TOKEN_TTL_HOURS = Number(process.env.AUTH_TOKEN_TTL_HOURS) || 24;
+const INTERNAL_API_KEY = (process.env.INTERNAL_API_KEY || '').trim();
 const ALLOWED_RETURN_ORIGINS = (process.env.ALLOWED_RETURN_ORIGINS || '')
   .split(',')
   .map((origin) => origin.trim().replace(/\/+$/, ''))
@@ -934,6 +935,144 @@ async function listTenantPlanPayments({ tenantId }) {
   );
 }
 
+function requireInternalKey(req, res, next) {
+  if (!INTERNAL_API_KEY) {
+    return res.status(503).json({
+      success: false,
+      message: 'INTERNAL_API_KEY is not configured on the payment server.',
+    });
+  }
+  const provided = String(req.headers['x-internal-key'] || '').trim();
+  if (!provided) {
+    return res.status(401).json({
+      success: false,
+      message: 'Missing internal API key.',
+    });
+  }
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(INTERNAL_API_KEY, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid internal API key.',
+    });
+  }
+  return next();
+}
+
+async function listExternalPayments({
+  tenantId = '',
+  status = '',
+  search = '',
+  count = 100,
+  skip = 0,
+} = {}) {
+  const BATCH_SIZE = 100;
+  const MAX_PAGES = 10;
+  const paymentsById = new Map();
+  let orderSkip = 0;
+  let truncated = false;
+  const normalizedTenantId = String(tenantId || '').trim();
+  const normalizedStatus = String(status || '').trim().toLowerCase();
+  const normalizedSearch = String(search || '').trim().toLowerCase();
+
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const batch = await razorpay.orders.all({
+      count: BATCH_SIZE,
+      skip: orderSkip,
+      'expand[]': 'payments',
+    });
+
+    const orders = Array.isArray(batch?.items) ? batch.items : [];
+    for (const order of orders) {
+      if (order?.notes?.appSource !== APP_SOURCE) continue;
+      const orderTenantId = String(order?.notes?.tenantId || '').trim();
+      if (normalizedTenantId && orderTenantId !== normalizedTenantId) continue;
+
+      const orderPayments = Array.isArray(order?.payments?.items)
+        ? order.payments.items
+        : [];
+      for (const payment of orderPayments) {
+        if (!payment?.id || paymentsById.has(payment.id)) continue;
+        const item = {
+          id: payment.id,
+          orderId: order.id,
+          amount: Number(payment.amount ?? order.amount ?? 0),
+          currency: payment.currency || order.currency || 'INR',
+          status: payment.status || 'captured',
+          method: payment.method || 'N/A',
+          planId: order?.notes?.planId || '',
+          planName: order?.notes?.planName || '',
+          interval: order?.notes?.interval || '',
+          tenantId: orderTenantId,
+          tenantName: order?.notes?.tenantName || '',
+          customerName: order?.notes?.customerName || '',
+          customerEmail: order?.notes?.customerEmail || payment.email || '',
+          customerPhone: order?.notes?.customerPhone || payment.contact || '',
+          description: order?.notes?.description || payment.description || '',
+          checkoutMode: order?.notes?.checkoutMode || 'admin',
+          errorDescription: payment.error_description || '',
+          verified:
+            payment.status === 'captured' || payment.status === 'authorized',
+          createdAt:
+            payment.created_at ||
+            order.created_at ||
+            Math.floor(Date.now() / 1000),
+        };
+        paymentsById.set(payment.id, item);
+      }
+    }
+
+    if (orders.length < BATCH_SIZE) {
+      break;
+    }
+    orderSkip += orders.length;
+    if (page === MAX_PAGES - 1) {
+      truncated = true;
+    }
+  }
+
+  let items = Array.from(paymentsById.values()).sort(
+    (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
+  );
+
+  if (normalizedStatus && normalizedStatus !== 'all') {
+    items = items.filter((item) => {
+      const s = String(item.status || '').toLowerCase();
+      if (normalizedStatus === 'paid') return s === 'captured' || s === 'paid';
+      return s === normalizedStatus;
+    });
+  }
+
+  if (normalizedSearch) {
+    items = items.filter((item) => {
+      const haystack = [
+        item.id,
+        item.orderId,
+        item.tenantName,
+        item.customerName,
+        item.customerEmail,
+        item.customerPhone,
+        item.planName,
+        item.description,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(normalizedSearch);
+    });
+  }
+
+  const total = items.length;
+  const pageItems = items.slice(skip, skip + count);
+
+  return {
+    total,
+    items: pageItems,
+    hasMore: skip + pageItems.length < total || truncated,
+    summary: buildPaymentSummary(items),
+  };
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'razorpay-payment-server' });
 });
@@ -1450,6 +1589,41 @@ app.post('/api/razorpay/record-failure', requireAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Unable to record failed payment.',
+    });
+  }
+});
+
+// Internal server-to-server endpoint for Insuraa Super Admin panel
+app.get('/api/razorpay/internal/payments', requireInternalKey, async (req, res) => {
+  try {
+    const tenantId = typeof req.query?.tenantId === 'string' ? req.query.tenantId.trim() : '';
+    const status = typeof req.query?.status === 'string' ? req.query.status.trim() : '';
+    const search = typeof req.query?.search === 'string' ? req.query.search.trim() : '';
+    const rawCount = Number(req.query?.count);
+    const rawSkip = Number(req.query?.skip);
+    const count = Number.isFinite(rawCount)
+      ? Math.min(Math.max(Math.trunc(rawCount), 1), 500)
+      : 200;
+    const skip = Number.isFinite(rawSkip) ? Math.max(Math.trunc(rawSkip), 0) : 0;
+
+    const result = await listExternalPayments({ tenantId, status, search, count, skip });
+    return res.json({
+      success: true,
+      count: result.items.length,
+      total: result.total,
+      items: result.items,
+      hasMore: result.hasMore,
+      summary: result.summary,
+    });
+  } catch (error) {
+    console.error('Internal list payments error:', error?.error || error);
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({
+      success: false,
+      message:
+        error?.error?.description ||
+        error?.message ||
+        'Unable to load payment list.',
     });
   }
 });
