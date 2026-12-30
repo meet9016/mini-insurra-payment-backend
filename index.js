@@ -1153,6 +1153,8 @@ app.get('/api/razorpay/create-order', async (req, res) => {
     customerEmail = '',
     phone = '',
     customerPhone = '',
+    gstNumber = '',
+    companyAddress = '',
     returnUrl = '',
   } = req.query || {};
 
@@ -1190,6 +1192,10 @@ app.get('/api/razorpay/create-order', async (req, res) => {
       customerPhone: resolvedPhone,
       returnUrl: sanitizeNoteValue(safeReturnUrl, 240),
     };
+    const resolvedGst = sanitizeNoteValue(gstNumber, 30);
+    const resolvedAddress = sanitizeNoteValue(companyAddress, 250);
+    if (resolvedGst) notes.gstNumber = resolvedGst;
+    if (resolvedAddress) notes.companyAddress = resolvedAddress;
 
     const result = await createOrderRecord({
       amount,
